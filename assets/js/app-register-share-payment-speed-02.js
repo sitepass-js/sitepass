@@ -9,6 +9,28 @@ async function completePendingRegistrationPayment(plan) {
         alert('실제 결제는 결제대행사(PG) 연동 및 서버 승인검증이 완료되기 전에는 처리할 수 없습니다.');
         return;
       }
+      // STEP103_V792_LEGACY_COMPLETION_ROUTE_GUARD
+      // 테스트 무료등록의 모든 구형 결제완료 진입점도
+      // STEP103 canonical draft upload 경로 하나로 통합한다.
+      if (
+        window.SITEPASS_TEST_NO_PAYMENT_MODE &&
+        typeof completeTestRegistrationInstantly === 'function'
+      ) {
+        const step103PendingV792 =
+          typeof getPendingRegistration === 'function'
+            ? getPendingRegistration()
+            : null;
+
+        if (!step103PendingV792 || !step103PendingV792.item) {
+          alert('결제 대기 중인 등록서류가 없습니다.');
+          return false;
+        }
+
+        return await completeTestRegistrationInstantly(
+          step103PendingV792.item,
+          step103PendingV792.paymentTier || 'first'
+        );
+      }
       if (sitePassRegistrationCompletionBusy) return;
       sitePassRegistrationCompletionBusy = true;
       try {
@@ -446,6 +468,15 @@ function resetForm(clearEdit = true) {
       item.serviceStatus = item.serviceStatus || row.service_status || '';
       item.paymentStatus = item.paymentStatus || row.payment_status || '';
       item.saveReason = item.saveReason || row.save_reason || '';
+
+      // OFFICIAL STEP103 v792:
+      // active-list 판정은 item_json/client 값보다 DB lifecycle_status를 우선합니다.
+      const serverLifecycleStatusV792 = String(row.lifecycle_status || '').trim().toLowerCase();
+      if (serverLifecycleStatusV792) {
+        item.lifecycleStatus = serverLifecycleStatusV792;
+        item.lifecycle_status = serverLifecycleStatusV792;
+      }
+
       if (sitePassEquipmentStatusLooksDeleted(item)) return null;
       item.createdAt = item.createdAt || row.created_at || '';
       item.updatedAt = item.updatedAt || row.updated_at || '';
@@ -454,7 +485,34 @@ function resetForm(clearEdit = true) {
       return item.code ? item : null;
     }
 
+    // OFFICIAL STEP103 v792:
+    // draft 장비는 등록검증/active 전환 전까지 일반 보관함에 표시하지 않습니다.
+    function sitePassStep103IsDraftEquipmentV792(item) {
+      item = item && typeof item === 'object' ? item : {};
+      const lifecycle = String(
+        item.lifecycleStatus ||
+        item.lifecycle_status ||
+        ''
+      ).trim().toLowerCase();
+
+      return lifecycle === 'draft';
+    }
+
+    function sitePassStep103FilterDraftFromActiveListV792(list) {
+      return (Array.isArray(list) ? list : []).filter(function(item) {
+        return !!item && !sitePassStep103IsDraftEquipmentV792(item);
+      });
+    }
+
     function mergePendingRegistrationIntoItems(list) {
+      // 일반회원 서버원본 보관함에서는 작성 중 registration draft를
+      // active 목록에 임의 병합하지 않습니다.
+      if (isSitePassMemberServerAuthoritativeMode()) {
+        return sitePassStep103FilterDraftFromActiveListV792(
+          mergeEquipmentItemLists(list)
+        );
+      }
+
       const pendingList = [];
       try {
         const pending = getPendingRegistration();
@@ -1552,7 +1610,11 @@ function resetForm(clearEdit = true) {
           return { ok:false, error };
         }
         const normalizedServerRows = rows.map(normalizeSupabaseEquipmentRow).filter(Boolean);
-        const serverItems = filterCurrentMemberEquipmentStorageScope(normalizedServerRows);
+
+        const serverItems = sitePassStep103FilterDraftFromActiveListV792(
+          filterCurrentMemberEquipmentStorageScope(normalizedServerRows)
+        );
+
         const serverCodes = new Set(serverItems.map(function(item){ return String(item && item.code || ''); }).filter(Boolean));
         try {
           console.info('[SitePass 보관함 동기화]', {
@@ -1564,7 +1626,9 @@ function resetForm(clearEdit = true) {
         } catch (e) {}
         readSitePassUnsyncedCodesV476().forEach(function(row){ if (serverCodes.has(String(row.code || ''))) clearSitePassEquipmentUnsyncedV476(row.code); });
         const unsyncedItems = getSitePassUnsyncedEquipmentItemsV476().filter(function(item){ return !serverCodes.has(String(item && item.code || '')); });
-        const visibleItems = mergeEquipmentItemLists(serverItems, unsyncedItems);
+        const visibleItems = sitePassStep103FilterDraftFromActiveListV792(
+          mergeEquipmentItemLists(serverItems, unsyncedItems)
+        );
         try { setServerEquipmentCache(serverItems); } catch (e) {}
         setSitePassServerAuthoritativeEquipmentItems(visibleItems);
         try { runtimeEquipmentItems = mergeEquipmentItemLists(visibleItems); } catch (e) { runtimeEquipmentItems = Array.isArray(visibleItems) ? visibleItems.slice(0, 100) : []; }
@@ -2640,6 +2704,82 @@ let sitePassStorageQuotaNoticeShownV496 = false;
       }
     }
 
+    async function removeStep103LegacyObjectsV792(objects) {
+      const rows = Array.isArray(objects) ? objects : [];
+      if (!rows.length) return { ok:true, removed:0 };
+
+      const api = window.SitePassSupabaseApi;
+      const client =
+        api && typeof api.getClient === 'function'
+          ? api.getClient()
+          : null;
+
+      if (
+        !client ||
+        !client.storage ||
+        typeof client.storage.from !== 'function'
+      ) {
+        return {
+          ok:false,
+          removed:0,
+          error:'STEP103 legacy cleanup client 없음'
+        };
+      }
+
+      const byBucket = {};
+
+      rows.forEach(function(row) {
+        const bucket = String(row && row.bucket || '').trim();
+        const path = String(row && row.path || '')
+          .replace(/^\/+/, '')
+          .trim();
+
+        if (!bucket || !path) return;
+
+        if (!byBucket[bucket]) byBucket[bucket] = [];
+
+        if (!byBucket[bucket].includes(path)) {
+          byBucket[bucket].push(path);
+        }
+      });
+
+      let removedCount = 0;
+
+      try {
+        for (const bucket of Object.keys(byBucket)) {
+          const paths = byBucket[bucket];
+
+          const result =
+            await client.storage
+              .from(bucket)
+              .remove(paths);
+
+          if (result && result.error) {
+            throw result.error;
+          }
+
+          removedCount += paths.length;
+        }
+
+        return {
+          ok:true,
+          removed:removedCount
+        };
+
+      } catch (error) {
+        return {
+          ok:false,
+          removed:removedCount,
+          error:
+            error &&
+            (
+              error.message ||
+              error.error_description ||
+              String(error)
+            )
+        };
+      }
+    }
     async function completeTestRegistrationInstantly(item, paymentTier) {
       if (sitePassRegistrationCompletionBusy) return false;
       sitePassRegistrationCompletionBusy = true;
@@ -2652,6 +2792,10 @@ let sitePassStorageQuotaNoticeShownV496 = false;
         || ''
       ).trim();
       setSitePassRegistrationUploadBusyV515(true, '서류 저장중');
+
+      let step103PreparedRecordsV792 = [];
+      let step103LegacyNewObjectsV792 = [];
+
       try {
         try { saveRegistrationDraftNow(); } catch (e) {}
         const validation = validateRegistrationItemHasDownloadableDocs(item);
@@ -2678,63 +2822,321 @@ let sitePassStorageQuotaNoticeShownV496 = false;
         if (!equipmentRegister.buildPaidRegistrationItem && paidItem.bundleMeta) paidItem.bundleMeta.paymentText = info.planText + ' 결제완료';
         paidItem = applyCurrentMemberOwnerForEquipmentSync(paidItem, true);
 
-        const documentUpload = window.SitePassDocument && window.SitePassDocument.upload;
-        if (!documentUpload || typeof documentUpload.persistEquipmentDocuments !== 'function') {
-          throw new Error('[SitePass Step81] document upload public API unavailable');
-        }
-        const uploaded = await documentUpload.persistEquipmentDocuments(
-          paidItem,
-          'test_free_completed_storage_verified_v517',
-          updateSitePassRegistrationUploadProgressV515
-        );
-        if (!uploaded || !uploaded.ok || !uploaded.item) {
-          const detail = uploaded && uploaded.error ? (uploaded.error.message || uploaded.error) : '서버 저장 결과를 확인하지 못했습니다.';
-          throw new Error(String(detail || '서류 서버 저장 실패'));
-        }
-        const savedItem = uploaded.item;
-        if (Number(savedItem.storageUploadFailCount || 0) > 0 || Number(savedItem.storageVerifiedCount || 0) < Number(savedItem.storageExpectedCount || 0)) {
-          throw new Error('모든 첨부서류의 서버 저장 확인이 끝나지 않았습니다.');
+        const documentUpload =
+          window.SitePassDocument &&
+          window.SitePassDocument.upload;
+
+        if (
+          !documentUpload ||
+          typeof documentUpload.prepareNewRegistrationEquipmentDocumentsV792 !== 'function' ||
+          typeof documentUpload.cleanupNewRegistrationEquipmentDocumentsV792 !== 'function' ||
+          typeof documentUpload.isEquipmentDocumentKeyV792 !== 'function'
+        ) {
+          throw new Error(
+            '[SitePass Step103] canonical draft upload API unavailable'
+          );
         }
 
-        const items = getImmediateRegistrationCompletionItems(savedItem);
-        const saveResult = setItemsForImmediateRegistrationCompletion(items);
-        try { rememberRuntimeEquipmentItems(items); } catch (e) {}
-        if (completionDraftIdV730) {
-          try {
-            const lifecycleV730 = window.SitePassRegistrationDraftLifecycleV730;
-            if (lifecycleV730 && typeof lifecycleV730.finish === 'function') {
-              await lifecycleV730.finish(completionDraftIdV730, 'completed');
-            }
-          } catch (e) {
-            console.warn('테스트 등록완료 draft 추적 종료 지연:', e);
+        // STEP90의 기존 서버 소유권 preflight는 그대로 유지합니다.
+        const preflight =
+          await prepareEquipmentItemSaveToSupabaseV732R1C(
+            paidItem
+          );
+
+        const preparedItem =
+          preflight && preflight.item
+            ? preflight.item
+            : paidItem;
+
+        // 장비서류 8종만 canonical document/version/file/path를 서버에서 발급.
+        // 여기서는 VERIFY를 호출하지 않습니다.
+        const canonical =
+          await documentUpload.prepareNewRegistrationEquipmentDocumentsV792(
+            preparedItem,
+            updateSitePassRegistrationUploadProgressV515
+          );
+
+        if (!canonical || !canonical.ok || !canonical.item) {
+          const detail =
+            canonical && canonical.error
+              ? (
+                  canonical.error.message ||
+                  canonical.error
+                )
+              : 'STEP103 canonical 장비서류 업로드 실패';
+
+          throw new Error(String(detail));
+        }
+
+        step103PreparedRecordsV792 =
+          Array.isArray(canonical.preparedRecords)
+            ? canonical.preparedRecords
+            : [];
+
+        let step103Item = canonical.item;
+
+        // 기사/근로자 등 비장비서류는 기존 정상 legacy 업로드를 그대로 사용.
+        const legacyInput =
+          JSON.parse(
+            JSON.stringify(step103Item || {})
+          );
+
+        legacyInput.docs = {};
+
+        Object.keys(
+          (step103Item && step103Item.docs) || {}
+        ).forEach(function(key) {
+          if (
+            !documentUpload.isEquipmentDocumentKeyV792(key)
+          ) {
+            legacyInput.docs[key] =
+              step103Item.docs[key];
           }
-        }
-        try { clearPendingRegistration(); } catch (e) {}
-        try { clearRegistrationDraft(); } catch (e) {}
-        try { resetForm(false); } catch (e) {}
-        try { updateHomeRegistrationButton(); } catch (e) {}
-        sitePassEquipmentSyncMessage = '서류파일 서버저장 완료: ' + Number(savedItem.storageVerifiedCount || 0) + '개 확인';
+        });
 
-        window.sitePassFastCompletionItems = items;
-        const movedToList = showListScreenImmediatelyForRegistration(savedItem);
-        if (!movedToList) {
-          try { showScreen('listScreen', { replace:true }); } catch (e) { console.warn('보관함 화면 이동 실패:', e); }
-        }
-        const note = saveResult && saveResult.ok ? getStorageFallbackNote(saveResult) : '';
-        alert(`테스트 등록이 완료되었습니다.
+        if (Object.keys(legacyInput.docs).length) {
+          const legacyBefore =
+            JSON.parse(
+              JSON.stringify(legacyInput.docs)
+            );
 
-${escapePlainTextForAlert(savedItem.equipmentName || '장비')} 서류 ${Number(savedItem.storageVerifiedCount || 0)}개를 Storage에서 확인한 뒤 보관함에 저장했습니다.${note}`);
-        return true;
+          const legacyUploaded =
+            await uploadEquipmentItemDocsToSupabaseStorage(
+              legacyInput,
+              updateSitePassRegistrationUploadProgressV515
+            );
+
+          Object.keys(
+            (legacyUploaded && legacyUploaded.docs) || {}
+          ).forEach(function(key) {
+            const beforeDoc =
+              legacyBefore[key] || {};
+
+            const afterDoc =
+              legacyUploaded.docs[key] || {};
+
+            const beforePages =
+              Array.isArray(beforeDoc.pages)
+                ? beforeDoc.pages
+                : [];
+
+            const afterPages =
+              Array.isArray(afterDoc.pages)
+                ? afterDoc.pages
+                : [];
+
+            afterPages.forEach(function(page, index) {
+              const beforePage =
+                beforePages[index] || {};
+
+              const beforePath =
+                getStoredAttachmentPath(beforePage) ||
+                (
+                  index === 0
+                    ? getStoredAttachmentPath(beforeDoc)
+                    : ''
+                );
+
+              const afterPath =
+                getStoredAttachmentPath(page) ||
+                (
+                  index === 0
+                    ? getStoredAttachmentPath(afterDoc)
+                    : ''
+                );
+
+              if (!beforePath && afterPath) {
+                step103LegacyNewObjectsV792.push({
+                  bucket:
+                    getStoredAttachmentBucket(
+                      page && getStoredAttachmentPath(page)
+                        ? page
+                        : afterDoc
+                    ),
+                  path:afterPath
+                });
+              }
+            });
+
+            step103Item.docs[key] = afterDoc;
+          });
+        }
+
+        // 서버 item_json 저장용으로 URL/data/blob 제거.
+        const serverItem =
+          stripItemDataUrlsForServerStorage(
+            step103Item
+          );
+
+        // 브라우저 cache에서도 draft로 명시하여 active-list guard가 확실히 적용되게 함.
+        serverItem.lifecycleStatus = 'draft';
+        serverItem.lifecycle_status = 'draft';
+        serverItem.storageMode =
+          'supabase-storage-step103-pending-v792';
+
+        serverItem.storageUploadedAt =
+          new Date().toISOString();
+
+        const persistResult =
+          await saveEquipmentItemToSupabase(
+            serverItem,
+            'step103_draft_document_upload_pending_v792'
+          );
+
+        if (!persistResult || persistResult.ok !== true) {
+          const persistError =
+            persistResult && persistResult.error
+              ? (
+                  persistResult.error.message ||
+                  persistResult.error
+                )
+              : 'STEP103 draft item_json 저장 실패';
+
+          throw new Error(
+            String(persistError)
+          );
+        }
+
+        let persistedData =
+          persistResult.data;
+
+        if (typeof persistedData === 'string') {
+          try {
+            persistedData =
+              JSON.parse(persistedData);
+          } catch (parseError) {}
+        }
+
+        const persistedLifecycle =
+          String(
+            persistedData &&
+            (
+              persistedData.lifecycleStatus ||
+              persistedData.lifecycle_status
+            ) ||
+            ''
+          ).trim().toLowerCase();
+
+        if (persistedLifecycle !== 'draft') {
+          throw new Error(
+            'STEP103 저장 후 equipment lifecycle이 draft가 아닙니다: ' +
+            (persistedLifecycle || '확인불가')
+          );
+        }
+
+        // 같은 화면에서 즉시 중복 클릭하는 경우 prepared pending 정보를 재사용할 수 있게
+        // 현재 pending item 객체만 서버 저장상태로 갱신합니다.
+        try {
+          item.docs =
+            JSON.parse(
+              JSON.stringify(serverItem.docs || {})
+            );
+
+          item.equipmentId =
+            serverItem.equipmentId ||
+            serverItem.equipment_id ||
+            item.equipmentId ||
+            '';
+
+          item.equipment_id =
+            item.equipmentId;
+
+          item.lifecycleStatus = 'draft';
+          item.lifecycle_status = 'draft';
+          item.storageMode =
+            'supabase-storage-step103-pending-v792';
+        } catch (stateError) {}
+
+        sitePassEquipmentSyncMessage =
+          'STEP103 서류 업로드 완료 · 서버 검증 대기';
+
+        alert(
+          '서류 업로드가 완료되었습니다.\n\n' +
+          '장비는 아직 등록완료가 아니며 draft 상태입니다.\n' +
+          '파일검증·필수서류 확인·active 전환은 다음 STEP104에서 진행합니다.'
+        );
+
+        // STEP103에서는 completed tracker/active 목록 이동을 하지 않습니다.
+        return false;
       } catch (e) {
-        console.error('v517 등록 전 Storage 업로드/확인 실패:', e);
-        try { saveRegistrationDraftNow(); } catch (draftError) {}
-        const message = e && e.message ? e.message : String(e || '알 수 없는 오류');
-        const isPolicyError = /row-level security|\brls\b|permission denied|unauthorized|not authorized|저장 권한/i.test(message);
-        alert(`등록완료로 처리하지 않았습니다.
+        console.error('STEP103 draft document upload failed:', e);
 
-${message}
+        let canonicalCleanup = null;
+        let legacyCleanup = null;
 
-${isPolicyError ? '작성내용과 첨부서류는 유지됩니다. SQL 적용 후 같은 화면에서 등록완료를 다시 눌러주세요.' : '작성내용은 유지됩니다. 오류가 난 서류를 다시 첨부한 뒤 등록완료를 눌러주세요.'}`);
+        try {
+          if (
+            step103PreparedRecordsV792.length &&
+            window.SitePassDocument &&
+            window.SitePassDocument.upload &&
+            typeof window.SitePassDocument.upload.cleanupNewRegistrationEquipmentDocumentsV792 === 'function'
+          ) {
+            canonicalCleanup =
+              await window.SitePassDocument.upload
+                .cleanupNewRegistrationEquipmentDocumentsV792(
+                  step103PreparedRecordsV792
+                );
+          }
+        } catch (cleanupError) {
+          canonicalCleanup = {
+            ok:false,
+            error:
+              cleanupError &&
+              (
+                cleanupError.message ||
+                String(cleanupError)
+              )
+          };
+        }
+
+        try {
+          if (step103LegacyNewObjectsV792.length) {
+            legacyCleanup =
+              await removeStep103LegacyObjectsV792(
+                step103LegacyNewObjectsV792
+              );
+          }
+        } catch (legacyCleanupError) {
+          legacyCleanup = {
+            ok:false,
+            error:
+              legacyCleanupError &&
+              (
+                legacyCleanupError.message ||
+                String(legacyCleanupError)
+              )
+          };
+        }
+
+        try { saveRegistrationDraftNow(); }
+        catch (draftError) {}
+
+        const message =
+          e && e.message
+            ? e.message
+            : String(e || '알 수 없는 오류');
+
+        const cleanupProblem =
+          (
+            canonicalCleanup &&
+            canonicalCleanup.ok === false
+          ) ||
+          (
+            legacyCleanup &&
+            legacyCleanup.ok === false
+          );
+
+        alert(
+          '등록완료로 처리하지 않았습니다.\n\n' +
+          message +
+          '\n\n장비는 draft 상태로 유지됩니다.' +
+          (
+            cleanupProblem
+              ? '\n\n※ 실패 정리 중 확인이 필요한 항목이 있습니다. 새 등록을 반복하기 전에 진단이 필요합니다.'
+              : '\n\n업로드 실패분 정리를 수행했습니다. 작성내용은 유지됩니다.'
+          )
+        );
+
         return false;
       } finally {
         setSitePassRegistrationUploadBusyV515(false);

@@ -722,6 +722,667 @@
     }
   }
 
+  // OFFICIAL STEP103 v792:
+  // 신규등록 장비서류 8종만 canonical pending 경로를 서버에서 발급받아 업로드합니다.
+  // 여기서는 VERIFY/current_version/active 전환을 절대 수행하지 않습니다.
+
+  function step103ValidUuidV792(value){
+    return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i
+      .test(clean(value));
+  }
+
+  function isEquipmentDocumentKeyV792(key){
+    return EQUIPMENT_DOCUMENT_KEYS.indexOf(clean(key))>=0;
+  }
+
+  function step103RegistrationPagesV792(doc,key){
+    doc=doc&&typeof doc==='object'?doc:{};
+
+    if(Array.isArray(doc.pages) && doc.pages.length){
+      return doc.pages.slice();
+    }
+
+    if(!hasRealAttachment(doc))return [];
+
+    return [{
+      id:clean(doc.id)||('legacy_'+clean(key)+'_1'),
+      fileName:clean(doc.fileName)||'첨부파일',
+      previewDataUrl:doc.previewDataUrl||'',
+      editDataUrl:doc.editDataUrl||'',
+      correctedDataUrl:doc.correctedDataUrl||'',
+      originalDataUrl:doc.originalDataUrl||'',
+      fileDataUrl:doc.fileDataUrl||'',
+      dataUrl:doc.dataUrl||'',
+      fileObjectUrl:doc.fileObjectUrl||'',
+      blobUrl:doc.blobUrl||'',
+      storageBucket:doc.storageBucket||doc.storage_bucket||'',
+      storagePath:doc.storagePath||doc.storage_path||''
+    }];
+  }
+
+  function step103WaitV792(ms){
+    return new Promise(function(resolve){
+      setTimeout(resolve,Math.max(0,Number(ms||0)));
+    });
+  }
+
+  async function step103StorageExistsV792(api,bucket,path){
+    if(!api || typeof api.storageExists!=='function'){
+      return {exists:true,skipped:true};
+    }
+
+    var first=await api.storageExists(bucket,path);
+    if(first && first.exists)return first;
+
+    await step103WaitV792(450);
+
+    var second=await api.storageExists(bucket,path);
+    return second||{exists:false};
+  }
+
+  async function step103RemovePreparedStorageV792(targets){
+    var api=window.SitePassSupabaseApi;
+    var client=
+      api && typeof api.getClient==='function'
+        ? api.getClient()
+        : null;
+
+    if(
+      !client ||
+      !client.storage ||
+      typeof client.storage.from!=='function'
+    ){
+      throw new Error('STEP103 Storage cleanup client 없음');
+    }
+
+    var byBucket={};
+
+    (Array.isArray(targets)?targets:[]).forEach(function(row){
+      var bucket=clean(row && row.storage_bucket);
+      var path=clean(row && row.storage_path).replace(/^\/+/,'');
+
+      if(!bucket || !path)return;
+
+      if(!byBucket[bucket])byBucket[bucket]=[];
+      if(byBucket[bucket].indexOf(path)<0){
+        byBucket[bucket].push(path);
+      }
+    });
+
+    var buckets=Object.keys(byBucket);
+
+    for(var i=0;i<buckets.length;i++){
+      var bucket=buckets[i];
+      var removed=
+        await client.storage
+          .from(bucket)
+          .remove(byBucket[bucket]);
+
+      if(removed && removed.error){
+        throw removed.error;
+      }
+    }
+
+    return true;
+  }
+
+  async function cleanupNewRegistrationEquipmentDocumentsV792(records){
+    var api=window.SitePassSupabaseApi;
+    var rows=Array.isArray(records)?records.slice():[];
+    var failures=[];
+
+    for(var i=rows.length-1;i>=0;i--){
+      var record=rows[i]||{};
+      var versionId=clean(record.versionId);
+      var targets=Array.isArray(record.uploadTargets)
+        ? record.uploadTargets
+        : [];
+
+      try{
+        await step103RemovePreparedStorageV792(targets);
+
+        if(versionId){
+          if(!api || typeof api.rpc!=='function'){
+            throw new Error('STEP103 draft abort RPC 연결 없음');
+          }
+
+          var aborted=await api.rpc(
+            'sitepass_abort_equipment_document_upload_v1',
+            {p_version_id:versionId}
+          );
+
+          if(aborted && aborted.error){
+            throw aborted.error;
+          }
+        }
+      }catch(error){
+        failures.push({
+          versionId:versionId,
+          error:clean(
+            error &&
+            (
+              error.message ||
+              error.error_description ||
+              error
+            )
+          )
+        });
+      }
+    }
+
+    return {
+      ok:failures.length===0,
+      attempted:rows.length,
+      failures:failures
+    };
+  }
+
+  async function step103PendingDocToUiV792(
+    existing,
+    preparedData,
+    localFiles
+  ){
+    var api=window.SitePassSupabaseApi;
+    var doc=
+      existing && typeof existing==='object'
+        ? Object.assign({},existing)
+        : {};
+
+    var versionId=clean(preparedData && preparedData.version_id);
+    var documentId=clean(preparedData && preparedData.document_id);
+    var uploadTargets=
+      Array.isArray(preparedData && preparedData.upload_targets)
+        ? preparedData.upload_targets
+        : [];
+
+    var byPage={};
+
+    uploadTargets.forEach(function(row){
+      byPage[Number(row && row.page_no)]=row;
+    });
+
+    var pages=[];
+
+    for(var i=0;i<localFiles.length;i++){
+      var local=localFiles[i];
+      var row=byPage[local.pageNo];
+
+      if(!row){
+        throw new Error(
+          'STEP103 page '+local.pageNo+' server target 없음'
+        );
+      }
+
+      var bucket=clean(
+        row.storage_bucket || 'sitepass-documents'
+      );
+
+      var path=clean(
+        row.storage_path
+      ).replace(/^\/+/,'');
+
+      var url='';
+
+      if(
+        api &&
+        typeof api.storageResolveUrl==='function' &&
+        bucket &&
+        path
+      ){
+        try{
+          url=await api.storageResolveUrl(
+            bucket,
+            path,
+            {
+              preferSigned:true,
+              forceRefresh:true
+            }
+          );
+        }catch(error){
+          url='';
+        }
+      }
+
+      pages.push({
+        id:'canonical_'+clean(row.file_id||local.pageNo),
+        canonicalFileId:clean(row.file_id),
+        canonicalVersionId:versionId,
+        fileName:
+          clean(row.original_file_name) ||
+          local.originalFileName ||
+          ('첨부파일 '+local.pageNo),
+        fileSource:'서버 업로드대기',
+        fileType:normalizeMime(
+          row.mime_type || local.mimeType,
+          row.original_file_name || local.originalFileName
+        ),
+        storageBucket:bucket,
+        storagePath:path,
+        storagePublicUrl:'',
+        publicUrl:'',
+        signedUrl:url,
+        storageAccessUrl:url,
+        fileUrl:url,
+        downloadUrl:url,
+        previewDataUrl:url,
+        editDataUrl:url,
+        originalDataUrl:'',
+        correctedDataUrl:'',
+        fileDataUrl:'',
+        dataUrl:'',
+        fileObjectUrl:'',
+        blobUrl:'',
+        previewChoice:'storage',
+        autoFit:'canonical-storage',
+        sitePassRenewalNew:false,
+        addedAt:new Date().toISOString()
+      });
+    }
+
+    [
+      'originalDataUrl',
+      'correctedDataUrl',
+      'fileDataUrl',
+      'dataUrl',
+      'fileObjectUrl',
+      'blobUrl'
+    ].forEach(function(field){
+      if(field in doc)doc[field]='';
+    });
+
+    doc.pages=pages;
+    doc.pageCount=pages.length;
+
+    doc.fileName=
+      pages.length
+        ? (
+            '첨부 '+pages.length+'장 · '+
+            pages.map(function(page){
+              return page.fileName;
+            }).join(', ')
+          )
+        : '';
+
+    doc.fileType=
+      pages[0] && pages[0].fileType || '';
+
+    doc.storageBucket=
+      pages[0] && pages[0].storageBucket || '';
+
+    doc.storagePath=
+      pages[0] && pages[0].storagePath || '';
+
+    doc.storagePublicUrl='';
+    doc.publicUrl='';
+
+    doc.signedUrl=
+      pages[0] && pages[0].signedUrl || '';
+
+    doc.storageAccessUrl=
+      pages[0] && pages[0].storageAccessUrl || '';
+
+    doc.fileUrl=
+      pages[0] && pages[0].fileUrl || '';
+
+    doc.downloadUrl=
+      pages[0] && pages[0].downloadUrl || '';
+
+    doc.previewDataUrl=
+      pages[0] && pages[0].previewDataUrl || '';
+
+    doc.editDataUrl=
+      pages[0] && pages[0].editDataUrl || '';
+
+    doc.canonicalDocumentId=documentId;
+    doc.canonicalStatus='pending';
+    doc.storageMode='supabase-storage-canonical-pending-v792';
+
+    delete doc.canonicalCurrentVersionId;
+    delete doc.canonicalVersionNo;
+
+    return doc;
+  }
+
+  async function prepareNewRegistrationEquipmentDocumentsV792(
+    item,
+    progress
+  ){
+    var api=window.SitePassSupabaseApi;
+
+    if(
+      !api ||
+      typeof api.rpc!=='function' ||
+      typeof api.storageUpload!=='function'
+    ){
+      return {
+        ok:false,
+        error:new Error(
+          'STEP103 canonical document API 연결이 없습니다.'
+        ),
+        preparedRecords:[]
+      };
+    }
+
+    var output=clone(item)||{};
+    output.docs=
+      output.docs && typeof output.docs==='object'
+        ? output.docs
+        : {};
+
+    var equipmentId=clean(
+      output.equipmentId ||
+      output.equipment_id
+    );
+
+    if(!step103ValidUuidV792(equipmentId)){
+      return {
+        ok:false,
+        error:new Error(
+          'STEP103 서버 발급 equipment_id가 없습니다.'
+        ),
+        preparedRecords:[]
+      };
+    }
+
+    output.equipmentId=equipmentId;
+    output.equipment_id=equipmentId;
+
+    var plans=[];
+
+    EQUIPMENT_DOCUMENT_KEYS.forEach(function(key){
+      var doc=
+        output.docs[key] &&
+        typeof output.docs[key]==='object'
+          ? output.docs[key]
+          : null;
+
+      if(!doc || !hasRealAttachment(doc))return;
+
+      plans.push({
+        key:key,
+        doc:doc
+      });
+    });
+
+    var preparedRecords=[];
+    var confirmedCount=0;
+    var expectedCount=0;
+
+    try{
+      for(var index=0;index<plans.length;index++){
+        var target=plans[index];
+        var existingDoc=target.doc||{};
+
+        var existingPendingPages=
+          Array.isArray(existingDoc.pages)
+            ? existingDoc.pages
+            : [];
+
+        var reusablePending=
+          clean(existingDoc.canonicalStatus)==='pending' &&
+          existingPendingPages.length>0 &&
+          existingPendingPages.every(function(page){
+            return (
+              !!clean(page && page.canonicalVersionId) &&
+              !!clean(
+                page &&
+                (
+                  page.storagePath ||
+                  page.storage_path
+                )
+              )
+            );
+          });
+
+        if(reusablePending){
+          for(
+            var existingIndex=0;
+            existingIndex<existingPendingPages.length;
+            existingIndex++
+          ){
+            var existingPage=existingPendingPages[existingIndex];
+            var existingBucket=clean(
+              existingPage.storageBucket ||
+              existingPage.storage_bucket ||
+              'sitepass-documents'
+            );
+            var existingPath=clean(
+              existingPage.storagePath ||
+              existingPage.storage_path
+            ).replace(/^\/+/,'');
+
+            var existingProbe=
+              await step103StorageExistsV792(
+                api,
+                existingBucket,
+                existingPath
+              );
+
+            if(!existingProbe || !existingProbe.exists){
+              throw new Error(
+                'STEP103 기존 pending Storage 객체를 확인하지 못했습니다.'
+              );
+            }
+
+            confirmedCount++;
+            expectedCount++;
+          }
+
+          continue;
+        }
+
+        if(clean(existingDoc.canonicalCurrentVersionId)){
+          throw new Error(
+            'STEP103 신규등록 draft에 이미 current canonical version이 있습니다.'
+          );
+        }
+
+        var pages=
+          step103RegistrationPagesV792(
+            existingDoc,
+            target.key
+          );
+
+        if(!pages.length){
+          throw new Error(
+            'STEP103 '+target.key+
+            ' 업로드할 페이지가 없습니다.'
+          );
+        }
+
+        if(typeof progress==='function'){
+          progress(
+            confirmedCount,
+            Math.max(1,expectedCount+pages.length),
+            target.key+' 서버경로 준비'
+          );
+        }
+
+        var localFiles=
+          await prepareLocalFiles(pages);
+
+        var filesPayload=
+          localFiles.map(function(file){
+            return {
+              page_no:file.pageNo,
+              mime_type:file.mimeType,
+              original_file_name:file.originalFileName,
+              file_size_bytes:file.fileSizeBytes
+            };
+          });
+
+        var prepared=
+          await api.rpc(
+            'sitepass_prepare_equipment_document_upload_v1',
+            {
+              p_equipment_id:equipmentId,
+              p_document_type:target.key,
+              p_files:filesPayload,
+              p_expiry_date:
+                clean(existingDoc.expireDate) || null
+            }
+          );
+
+        if(prepared && prepared.error){
+          throw prepared.error;
+        }
+
+        var preparedData=
+          parseRpcData(
+            prepared && prepared.data
+          );
+
+        if(
+          !preparedData ||
+          preparedData.ok!==true
+        ){
+          throw new Error(
+            'STEP103 canonical prepare RPC가 완료되지 않았습니다.'
+          );
+        }
+
+        if(preparedData.current_version_changed!==false){
+          throw new Error(
+            'STEP103 prepare 단계에서 current_version 변경이 감지되었습니다.'
+          );
+        }
+
+        var versionId=clean(
+          preparedData.version_id
+        );
+
+        var uploadTargets=
+          Array.isArray(preparedData.upload_targets)
+            ? preparedData.upload_targets
+            : [];
+
+        if(
+          !versionId ||
+          uploadTargets.length!==localFiles.length
+        ){
+          throw new Error(
+            'STEP103 server upload target 수가 실제 파일 수와 일치하지 않습니다.'
+          );
+        }
+
+        var record={
+          documentType:target.key,
+          documentId:clean(preparedData.document_id),
+          versionId:versionId,
+          uploadTargets:uploadTargets
+        };
+
+        preparedRecords.push(record);
+
+        var targetByPage={};
+
+        uploadTargets.forEach(function(row){
+          targetByPage[Number(row.page_no)]=row;
+        });
+
+        expectedCount+=localFiles.length;
+
+        for(var fileIndex=0;fileIndex<localFiles.length;fileIndex++){
+          var local=localFiles[fileIndex];
+          var serverTarget=
+            targetByPage[local.pageNo];
+
+          if(!serverTarget){
+            throw new Error(
+              'STEP103 page '+local.pageNo+
+              ' server upload target 없음'
+            );
+          }
+
+          var bucket=clean(
+            serverTarget.storage_bucket
+          );
+
+          var path=clean(
+            serverTarget.storage_path
+          ).replace(/^\/+/,'');
+
+          if(!bucket || !path){
+            throw new Error(
+              'STEP103 서버 업로드 bucket/path가 비었습니다.'
+            );
+          }
+
+          if(typeof progress==='function'){
+            progress(
+              confirmedCount,
+              Math.max(1,expectedCount),
+              target.key+
+              ' 업로드 '+
+              (fileIndex+1)+'/'+localFiles.length
+            );
+          }
+
+          var uploaded=
+            await api.storageUpload(
+              bucket,
+              path,
+              local.blob,
+              {
+                upsert:false,
+                cacheControl:'31536000',
+                contentType:local.mimeType
+              }
+            );
+
+          if(uploaded && uploaded.error){
+            throw uploaded.error;
+          }
+
+          var probe=
+            await step103StorageExistsV792(
+              api,
+              bucket,
+              path
+            );
+
+          if(!probe || !probe.exists){
+            throw new Error(
+              'STEP103 지정 Storage path 업로드 확인 실패'
+            );
+          }
+
+          confirmedCount++;
+        }
+
+        output.docs[target.key]=
+          await step103PendingDocToUiV792(
+            existingDoc,
+            preparedData,
+            localFiles
+          );
+      }
+
+      return {
+        ok:true,
+        item:output,
+        preparedRecords:preparedRecords,
+        canonicalConfirmedCount:confirmedCount,
+        canonicalExpectedCount:expectedCount
+      };
+
+    }catch(error){
+
+      var cleanup=
+        await cleanupNewRegistrationEquipmentDocumentsV792(
+          preparedRecords
+        );
+
+      return {
+        ok:false,
+        error:error,
+        preparedRecords:[],
+        cleanup:cleanup,
+        canonicalConfirmedCount:confirmedCount,
+        canonicalExpectedCount:expectedCount
+      };
+    }
+  }
   var api={
     handleFileChange:function(event){
       var target=event&&event.target;
@@ -734,6 +1395,9 @@
       return need('uploadAndPersistEquipmentItemDocsInBackground')(item,reason,progress);
     },
 
+    prepareNewRegistrationEquipmentDocumentsV792:prepareNewRegistrationEquipmentDocumentsV792,
+    cleanupNewRegistrationEquipmentDocumentsV792:cleanupNewRegistrationEquipmentDocumentsV792,
+    isEquipmentDocumentKeyV792:isEquipmentDocumentKeyV792,
     persistActiveEquipmentRenewal:persistActiveEquipmentRenewal,
     hydrateActiveDocumentState:hydrateActiveDocumentState,
     hydrateAdminDocumentState:hydrateAdminDocumentState,
