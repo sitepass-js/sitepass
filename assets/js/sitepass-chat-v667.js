@@ -1231,6 +1231,13 @@
     today.setHours(0,0,0,0);
     var states = [];
     safeItems460().forEach(function(item, itemIndex){
+      var paymentStatus = String((item && (item.paymentStatus || item.payment_status)) || '').trim();
+      var serviceStatus = String((item && (item.serviceStatus || item.service_status)) || '').trim();
+
+      // POSTLOCK v792 FIX2:
+      // 결제 완료 전 pending registration 장비는 정식 등록 장비가 아니므로
+      // D-30/D-15/D-7/D-DAY 만료알림 상태를 생성하지 않습니다.
+      if (paymentStatus === '결제대기' || serviceStatus === '결제대기') return;
       var docsObject = item && item.docs && typeof item.docs === 'object' ? item.docs : {};
       var itemStable = String(item.code || item.id || item.shareCode || item.equipmentNo || item.carNo || item.vehicleNo || itemNo(item) || ('item-' + itemIndex));
       Object.keys(docsObject).forEach(function(docKey){
