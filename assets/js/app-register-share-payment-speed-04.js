@@ -500,6 +500,16 @@ function openPendingRegistrationPaymentScreen(pending) {
       if (item.isDeleted || item.is_deleted || item.deletedAt || item.withdrawnAt) return false;
       if (raw.indexOf('orphan_deleted') >= 0 || raw.indexOf('withdrawn') >= 0 || raw.indexOf('deleted') >= 0 || raw.indexOf('탈퇴') >= 0 || raw.indexOf('삭제') >= 0) return false;
       if (raw.indexOf('결제대기') >= 0 || raw.indexOf('pending') >= 0 || raw.indexOf('미결제') >= 0) return false;
+      // SITEPASS_OPERATIONAL_TEST_REGISTRATION_COUNT_V1
+      // 실제 결제완료로 해석하지 않고 등록대수/UI 문맥에서만 포함합니다.
+      if (
+        raw.indexOf(
+          'operational_test_registration_v1'
+        ) >= 0
+      ) {
+        return true;
+      }
+
       return raw.indexOf('등록결제완료') >= 0 || raw.indexOf('결제완료') >= 0 || raw.indexOf('유료사용') >= 0 || !!item.paidAt || !!item.trialEndsAt;
     }
 
