@@ -1709,6 +1709,71 @@ Storage 확인: ${Number(savedEditItem.storageVerifiedCount || 0)}개
         }
         return;
       }
+      // SITEPASS_OPERATIONAL_TEST_ROUTE_V1
+      //
+      // 서버 capability가 true인 현재 회원만 결제화면을 건너뜁니다.
+      // false 또는 조회실패면 기존 일반회원 흐름을 그대로 사용합니다.
+      let sitePassOperationalCapabilityV1 = false;
+
+      try {
+        if (
+          typeof window.sitePassGetCurrentOperationalTestCapabilityV1
+            === 'function'
+        ) {
+          sitePassOperationalCapabilityV1 =
+            await window.sitePassGetCurrentOperationalTestCapabilityV1();
+        }
+      } catch (capabilityError) {
+        console.warn(
+          '[SitePass Operational] capability 조회 실패 - 일반 결제흐름 유지:',
+          capabilityError
+        );
+
+        sitePassOperationalCapabilityV1 =
+          false;
+      }
+
+
+      if (sitePassOperationalCapabilityV1) {
+
+        if (
+          typeof window.completeOperationalTestRegistrationV1
+            !== 'function'
+        ) {
+          alert(
+            '특수 운영계정 등록 모듈을 불러오지 못했습니다. 새로고침 후 다시 진행해주세요.'
+          );
+          return;
+        }
+
+        pendingRegistrationItemMemory =
+          pending;
+
+        try {
+          await window.completeOperationalTestRegistrationV1(
+            item,
+            pending.paymentTier ||
+              (
+                isAdditionalRegistration
+                  ? 'additional'
+                  : 'first'
+              ),
+            pending
+          );
+        } catch (operationalError) {
+          console.error(
+            '[SitePass Operational] 등록 처리 예외:',
+            operationalError
+          );
+
+          alert(
+            '특수 운영계정 등록 처리 중 오류가 발생했습니다. 작성내용은 유지됩니다.'
+          );
+        }
+
+        return;
+      }
+
       if (!setPendingRegistration(pending)) {
         alert('결제 대기 정보를 임시 저장하지 못했습니다. 사진 용량을 줄이거나 기존 코드를 정리한 뒤 다시 시도해주세요.');
         return;

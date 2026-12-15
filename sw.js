@@ -1,5 +1,5 @@
-const SITEPASS_SW_VERSION = 'v23.7.791-official-step102-server-equipment-draft';
-const SITEPASS_CACHE = 'sitepass-fast-23.7.791-official-step102-server-equipment-draft';
+const SITEPASS_SW_VERSION = 'v23.7.803-special-operational-registration-r1';
+const SITEPASS_CACHE = 'sitepass-fast-23.7.803-special-operational-registration-r1';
 const SITEPASS_CHAT_PRESENCE_V40 = new Map();
 const SITEPASS_SHELL = [
   './index.html',
@@ -74,14 +74,15 @@ const SITEPASS_SHELL = [
   './assets/js/features/admin/equipment-personnel/list.js?step=90-v733r2',
   './assets/js/features/admin/equipment-personnel/page.js?step=90-v733r2b-registration-status-move',
   './assets/js/features/admin/equipment-personnel/test.js?step=90-v733r2',
-  './assets/js/app-register-share-payment-speed-02.js?step=90-v732r1c-secure-save-preflight',
+  './assets/js/app-register-share-payment-speed-01.js?step=803-special-operational-registration-r1',
+  './assets/js/app-register-share-payment-speed-02.js?step=803-special-operational-registration-r1',
   './assets/js/features/share/member-view.js?step=83-v34-share-role-modularization',
   './assets/js/features/share/share-create.js?step=83-v34-share-role-modularization',
   './assets/js/features/share/recipient-view.js?step=83-v34-share-role-modularization',
   './assets/js/features/share/download.js?step=83-v34-share-role-modularization',
   './assets/js/features/share/print.js?step=83-v34-share-role-modularization',
   './assets/js/app-register-share-payment-speed-03.js?step=101-recipient-email-security-bind-r2',
-  './assets/js/app-register-share-payment-speed-04.js?step=102-v788-price-policy-33000-25900',
+  './assets/js/app-register-share-payment-speed-04.js?step=803-special-operational-registration-r1',
   './assets/js/sitepass-detail-refresh-v700.js?v=23.7.700-75-detail-refresh-restore-v2',
   './assets/js/sitepass-archive-v562.js?step=98-detail-single-source-v1',
   './assets/js/sitepass-shadow-lookup-v698.js?v=23.7.698-75-shadow-lookup-scale',

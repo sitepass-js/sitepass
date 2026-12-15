@@ -3143,6 +3143,735 @@ let sitePassStorageQuotaNoticeShownV496 = false;
         sitePassRegistrationCompletionBusy = false;
       }
     }
+    // ========================================================
+    // SITEPASS_OPERATIONAL_TEST_FRONTEND_V1
+    //
+    // 권한의 최종 근거는 항상 서버 capability RPC이다.
+    // login_id 문자열을 권한판정에 사용하지 않는다.
+    // 기존 test-free/일반 결제 함수는 수정하지 않는다.
+    // ========================================================
+
+    async function sitePassGetCurrentOperationalTestCapabilityV1() {
+      const api = window.SitePassSupabaseApi;
+
+      if (!api || typeof api.rpc !== 'function') {
+        console.warn(
+          '[SitePass Operational] capability RPC 연결 없음'
+        );
+        return false;
+      }
+
+      try {
+        const result =
+          await api.rpc(
+            'sitepass_get_current_operational_test_capability_v1',
+            {}
+          );
+
+        if (result && result.error) {
+          console.warn(
+            '[SitePass Operational] capability 확인 실패:',
+            result.error
+          );
+          return false;
+        }
+
+        let data = result ? result.data : null;
+
+        if (typeof data === 'string') {
+          try {
+            data = JSON.parse(data);
+          } catch (e) {}
+        }
+
+        if (!data || data.ok !== true) {
+          return false;
+        }
+
+        return data.operationalTestEquipmentV1 === true;
+
+      } catch (error) {
+        console.warn(
+          '[SitePass Operational] capability 확인 예외:',
+          error
+        );
+        return false;
+      }
+    }
+
+
+    function sitePassClearOperationalPaymentFieldsV1(item) {
+      item =
+        item && typeof item === 'object'
+          ? item
+          : {};
+
+      [
+        'paymentStatus',
+        'payment_status',
+        'paymentPlan',
+        'payment_plan',
+        'basicPlan',
+        'basic_plan',
+        'paidAt',
+        'paid_at',
+        'trialEndsAt',
+        'trial_ends_at',
+        'paymentAmount',
+        'payment_amount',
+        'paymentMethod',
+        'payment_method'
+      ].forEach(function(key) {
+        try {
+          delete item[key];
+        } catch (e) {}
+      });
+
+      return item;
+    }
+
+
+    async function completeOperationalTestRegistrationV1(
+      item,
+      paymentTier,
+      pending
+    ) {
+      if (sitePassRegistrationCompletionBusy) {
+        return false;
+      }
+
+      sitePassRegistrationCompletionBusy = true;
+
+      item =
+        item && typeof item === 'object'
+          ? item
+          : {};
+
+      pending =
+        pending && typeof pending === 'object'
+          ? pending
+          : {};
+
+      const completionDraftIdV730 =
+        String(
+          pending.serverRegistrationDraftIdV730 ||
+          (
+            typeof getRegistrationDraft === 'function' &&
+            getRegistrationDraft() &&
+            getRegistrationDraft().serverRegistrationDraftIdV730
+          ) ||
+          ''
+        ).trim();
+
+      setSitePassRegistrationUploadBusyV515(
+        true,
+        '특수 운영계정 서류 저장중'
+      );
+
+      let preparedRecords = [];
+      let legacyNewObjects = [];
+
+      /*
+       * finalizer RPC를 시작한 뒤에는
+       * 응답유실 여부를 알 수 없으므로 Storage를 자동삭제하지 않는다.
+       * 이미 commit 됐을 가능성에 대비한 fail-closed 경계다.
+       */
+      let finalizerStarted = false;
+
+      try {
+
+        try {
+          saveRegistrationDraftNow();
+        } catch (e) {}
+
+
+        const validation =
+          validateRegistrationItemHasDownloadableDocs(item);
+
+        if (!validation.ok) {
+          throw new Error(
+            validation.message ||
+            '서류 사진 데이터가 없어 등록을 중단합니다.'
+          );
+        }
+
+
+        const documentUpload =
+          window.SitePassDocument &&
+          window.SitePassDocument.upload;
+
+        if (
+          !documentUpload ||
+          typeof documentUpload.prepareNewRegistrationEquipmentDocumentsV792
+            !== 'function' ||
+          typeof documentUpload.cleanupNewRegistrationEquipmentDocumentsV792
+            !== 'function' ||
+          typeof documentUpload.isEquipmentDocumentKeyV792
+            !== 'function'
+        ) {
+          throw new Error(
+            '[SitePass Operational] canonical document API unavailable'
+          );
+        }
+
+
+        /*
+         * 일반 결제값을 만들지 않는다.
+         */
+        let operationalItem =
+          applyCurrentMemberOwnerForEquipmentSync(
+            { ...item },
+            true
+          );
+
+        operationalItem =
+          sitePassClearOperationalPaymentFieldsV1(
+            operationalItem
+          );
+
+
+        /*
+         * 기존 STEP90 서버 소유권 preflight 그대로 재사용.
+         */
+        const preflight =
+          await prepareEquipmentItemSaveToSupabaseV732R1C(
+            operationalItem
+          );
+
+        const preparedItem =
+          preflight && preflight.item
+            ? preflight.item
+            : operationalItem;
+
+
+        let preflightData =
+          preflight && preflight.data
+            ? preflight.data
+            : null;
+
+        if (typeof preflightData === 'string') {
+          try {
+            preflightData =
+              JSON.parse(preflightData);
+          } catch (e) {}
+        }
+
+
+        const serverEquipmentId =
+          String(
+            preparedItem.equipmentId ||
+            preparedItem.equipment_id ||
+            (
+              preflightData &&
+              (
+                preflightData.equipmentId ||
+                preflightData.equipment_id
+              )
+            ) ||
+            ''
+          ).trim();
+
+
+        if (!serverEquipmentId) {
+          throw new Error(
+            '[SitePass Operational] 서버 equipment_id 확인 실패'
+          );
+        }
+
+        preparedItem.equipmentId =
+          serverEquipmentId;
+
+        preparedItem.equipment_id =
+          serverEquipmentId;
+
+
+        /*
+         * 기존 STEP103 canonical 장비문서 업로드 그대로 재사용.
+         */
+        const canonical =
+          await documentUpload
+            .prepareNewRegistrationEquipmentDocumentsV792(
+              preparedItem,
+              updateSitePassRegistrationUploadProgressV515
+            );
+
+
+        if (
+          !canonical ||
+          canonical.ok !== true ||
+          !canonical.item
+        ) {
+          const detail =
+            canonical && canonical.error
+              ? (
+                  canonical.error.message ||
+                  canonical.error
+                )
+              : 'canonical 장비서류 업로드 실패';
+
+          throw new Error(
+            String(detail)
+          );
+        }
+
+
+        preparedRecords =
+          Array.isArray(canonical.preparedRecords)
+            ? canonical.preparedRecords
+            : [];
+
+
+        let operationalServerItem =
+          canonical.item;
+
+
+        /*
+         * 기사/근로자 등 비장비서류는 기존 정상 legacy 업로드를 그대로 사용.
+         */
+        const legacyInput =
+          JSON.parse(
+            JSON.stringify(
+              operationalServerItem || {}
+            )
+          );
+
+        legacyInput.docs = {};
+
+
+        Object.keys(
+          (
+            operationalServerItem &&
+            operationalServerItem.docs
+          ) || {}
+        ).forEach(function(key) {
+
+          if (
+            !documentUpload
+              .isEquipmentDocumentKeyV792(key)
+          ) {
+            legacyInput.docs[key] =
+              operationalServerItem.docs[key];
+          }
+
+        });
+
+
+        if (
+          Object.keys(legacyInput.docs).length
+        ) {
+          const legacyBefore =
+            JSON.parse(
+              JSON.stringify(
+                legacyInput.docs
+              )
+            );
+
+          const legacyUploaded =
+            await uploadEquipmentItemDocsToSupabaseStorage(
+              legacyInput,
+              updateSitePassRegistrationUploadProgressV515
+            );
+
+
+          Object.keys(
+            (
+              legacyUploaded &&
+              legacyUploaded.docs
+            ) || {}
+          ).forEach(function(key) {
+
+            const beforeDoc =
+              legacyBefore[key] || {};
+
+            const afterDoc =
+              legacyUploaded.docs[key] || {};
+
+            const beforePages =
+              Array.isArray(beforeDoc.pages)
+                ? beforeDoc.pages
+                : [];
+
+            const afterPages =
+              Array.isArray(afterDoc.pages)
+                ? afterDoc.pages
+                : [];
+
+
+            afterPages.forEach(function(page, index) {
+
+              const beforePage =
+                beforePages[index] || {};
+
+              const beforePath =
+                getStoredAttachmentPath(beforePage) ||
+                (
+                  index === 0
+                    ? getStoredAttachmentPath(beforeDoc)
+                    : ''
+                );
+
+              const afterPath =
+                getStoredAttachmentPath(page) ||
+                (
+                  index === 0
+                    ? getStoredAttachmentPath(afterDoc)
+                    : ''
+                );
+
+              if (!beforePath && afterPath) {
+                legacyNewObjects.push({
+                  bucket:
+                    getStoredAttachmentBucket(
+                      page &&
+                      getStoredAttachmentPath(page)
+                        ? page
+                        : afterDoc
+                    ),
+                  path:afterPath
+                });
+              }
+
+            });
+
+
+            operationalServerItem.docs[key] =
+              afterDoc;
+          });
+        }
+
+
+        /*
+         * item_json 저장 전 결제 관련 client 값 재제거.
+         */
+        let serverItem =
+          stripItemDataUrlsForServerStorage(
+            operationalServerItem
+          );
+
+        serverItem =
+          sitePassClearOperationalPaymentFieldsV1(
+            serverItem
+          );
+
+        serverItem.lifecycleStatus = 'draft';
+        serverItem.lifecycle_status = 'draft';
+
+        serverItem.storageMode =
+          'supabase-storage-operational-test-pending-v1';
+
+        serverItem.storageUploadedAt =
+          new Date().toISOString();
+
+
+        const persistResult =
+          await saveEquipmentItemToSupabase(
+            serverItem,
+            'operational_test_registration_upload_pending_v1'
+          );
+
+
+        if (
+          !persistResult ||
+          persistResult.ok !== true
+        ) {
+          const persistError =
+            persistResult &&
+            persistResult.error
+              ? (
+                  persistResult.error.message ||
+                  persistResult.error
+                )
+              : 'operational draft item 저장 실패';
+
+          throw new Error(
+            String(persistError)
+          );
+        }
+
+
+        const versionIds =
+          Array.from(
+            new Set(
+              preparedRecords
+                .map(function(row) {
+                  return String(
+                    row &&
+                    row.versionId ||
+                    ''
+                  ).trim();
+                })
+                .filter(Boolean)
+            )
+          );
+
+
+        if (!versionIds.length) {
+          throw new Error(
+            '[SitePass Operational] canonical version_id 없음'
+          );
+        }
+
+
+        const api =
+          window.SitePassSupabaseApi;
+
+        if (
+          !api ||
+          typeof api.rpc !== 'function'
+        ) {
+          throw new Error(
+            '[SitePass Operational] Finalizer RPC 연결 없음'
+          );
+        }
+
+
+        /*
+         * 여기부터는 응답유실 시 commit 여부가 불명확할 수 있다.
+         */
+        finalizerStarted = true;
+
+
+        const finalizerResult =
+          await api.rpc(
+            'sitepass_finalize_operational_test_registration_v1',
+            {
+              p_equipment_id:
+                serverEquipmentId,
+
+              p_version_ids:
+                versionIds
+            }
+          );
+
+
+        if (
+          finalizerResult &&
+          finalizerResult.error
+        ) {
+          throw finalizerResult.error;
+        }
+
+
+        let finalizerData =
+          finalizerResult
+            ? finalizerResult.data
+            : null;
+
+
+        if (
+          typeof finalizerData === 'string'
+        ) {
+          try {
+            finalizerData =
+              JSON.parse(finalizerData);
+          } catch (e) {}
+        }
+
+
+        if (
+          !finalizerData ||
+          finalizerData.ok !== true ||
+          finalizerData.operationalEntitlement
+            !== true
+        ) {
+          throw new Error(
+            '[SitePass Operational] Finalizer 결과 확인 실패'
+          );
+        }
+
+
+        /*
+         * 서버 완료 후 tracker만 종료.
+         * tracker 실패가 장비 완료상태를 되돌리지는 않는다.
+         */
+        if (
+          completionDraftIdV730 &&
+          typeof finishSitePassRegistrationDraftV791
+            === 'function'
+        ) {
+          try {
+            await finishSitePassRegistrationDraftV791(
+              completionDraftIdV730,
+              'completed'
+            );
+          } catch (trackerError) {
+            console.warn(
+              '[SitePass Operational] tracker 완료처리 확인 필요:',
+              trackerError
+            );
+          }
+        }
+
+
+        try {
+          clearPendingRegistration();
+        } catch (e) {}
+
+        try {
+          clearRegistrationDraft();
+        } catch (e) {}
+
+        try {
+          resetForm(false);
+        } catch (e) {}
+
+
+        /*
+         * payment 상태를 client가 만들어 저장하지 않는다.
+         * 서버 완료 row를 다시 읽어 화면에 반영한다.
+         */
+        if (
+          typeof syncSupabaseMyEquipmentItems ===
+          'function'
+        ) {
+          const syncResult =
+            await syncSupabaseMyEquipmentItems(
+              true,
+              true
+            );
+
+          if (
+            syncResult &&
+            syncResult.ok === false
+          ) {
+            console.warn(
+              '[SitePass Operational] 완료 후 보관함 동기화 확인 필요:',
+              syncResult
+            );
+          }
+        }
+
+
+        try {
+          updateHomeRegistrationButton();
+        } catch (e) {}
+
+
+        try {
+          showScreen(
+            'listScreen',
+            { replace:true }
+          );
+        } catch (e) {
+          console.warn(
+            '[SitePass Operational] 보관함 이동 실패:',
+            e
+          );
+        }
+
+
+        alert(
+          '특수 운영계정 장비등록이 완료되었습니다.\n\n' +
+          '결제단계는 사용하지 않았습니다.\n' +
+          '서버 문서검증과 등록완료가 정상 처리되었습니다.'
+        );
+
+
+        return true;
+
+
+      } catch (error) {
+
+        console.error(
+          '[SitePass Operational] 등록완료 실패:',
+          error
+        );
+
+
+        /*
+         * Finalizer 호출 전 실패만 자동 cleanup.
+         * Finalizer 호출 후에는 commit 여부가 불명확할 수 있으므로
+         * 원본 Storage 자동삭제 금지.
+         */
+        if (!finalizerStarted) {
+
+          try {
+            if (
+              preparedRecords.length &&
+              window.SitePassDocument &&
+              window.SitePassDocument.upload &&
+              typeof window.SitePassDocument.upload
+                .cleanupNewRegistrationEquipmentDocumentsV792
+                === 'function'
+            ) {
+              await window.SitePassDocument.upload
+                .cleanupNewRegistrationEquipmentDocumentsV792(
+                  preparedRecords
+                );
+            }
+          } catch (cleanupError) {
+            console.warn(
+              '[SitePass Operational] canonical cleanup 확인 필요:',
+              cleanupError
+            );
+          }
+
+
+          try {
+            if (
+              legacyNewObjects.length &&
+              typeof removeStep103LegacyObjectsV792
+                === 'function'
+            ) {
+              await removeStep103LegacyObjectsV792(
+                legacyNewObjects
+              );
+            }
+          } catch (legacyCleanupError) {
+            console.warn(
+              '[SitePass Operational] legacy cleanup 확인 필요:',
+              legacyCleanupError
+            );
+          }
+        }
+
+
+        try {
+          saveRegistrationDraftNow();
+        } catch (e) {}
+
+
+        const message =
+          error &&
+          (
+            error.message ||
+            error.error_description ||
+            String(error)
+          ) ||
+          '알 수 없는 오류';
+
+
+        alert(
+          '특수 운영계정 등록완료에 실패했습니다.\n\n' +
+          message +
+          (
+            finalizerStarted
+              ? '\n\n※ 서버 완료 여부가 불명확할 수 있으므로 서류 원본을 자동삭제하지 않았습니다. 같은 등록을 다시 시도하면 서버가 완료상태를 재확인합니다.'
+              : '\n\n작성내용은 유지됩니다.'
+          )
+        );
+
+
+        return false;
+
+      } finally {
+
+        setSitePassRegistrationUploadBusyV515(
+          false
+        );
+
+        sitePassRegistrationCompletionBusy =
+          false;
+      }
+    }
+
+
+    window.sitePassGetCurrentOperationalTestCapabilityV1 =
+      sitePassGetCurrentOperationalTestCapabilityV1;
+
+    window.completeOperationalTestRegistrationV1 =
+      completeOperationalTestRegistrationV1;
+
     window.completeTestRegistrationInstantly = completeTestRegistrationInstantly;
 
     function getStorageFallbackNote(result) {
